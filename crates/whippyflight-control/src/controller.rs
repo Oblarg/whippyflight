@@ -73,7 +73,7 @@
 //! path of its own.  Yaw needs none: its curvature is in range of the
 //! affine linearizer.
 
-use crate::allocation::{allocate, balanced_direction};
+use crate::allocation::{allocate, balanced_collective, balanced_direction, steady_speed};
 use crate::gains::{GainStorage, ReferenceModel, ThrustTorque};
 use crate::interpolation::{interpolate_feedback, interpolate_gains, InterpolatedGains, ScheduleStart};
 use crate::types::*;
@@ -140,6 +140,13 @@ pub struct ControllerState {
     schedule_start: Option<ScheduleStart>,
     /// See [`Self::set_schedule_every_tick`].
     schedule_every_tick: bool,
+    /// See [`Self::set_full_stick_voltage`].
+    full_stick_v: Volt,
+    /// See [`Self::set_throttle_response`].
+    throttle_response: Seconds,
+    /// Mean motor speed the collective holds, following the stick through
+    /// [`Self::set_throttle_response`]; `None` until the first tick.
+    collective_rps: Option<RotPerSec>,
 }
 
 impl ControllerState {
@@ -190,6 +197,9 @@ impl ControllerState {
             schedule: None,
             schedule_start: None,
             schedule_every_tick: false,
+            full_stick_v: Volt::new(0.0),
+            throttle_response: Seconds::new(0.0),
+            collective_rps: None,
         }
     }
 
@@ -209,6 +219,7 @@ impl ControllerState {
         self.reachable = None;
         self.schedule = None;
         self.schedule_start = None;
+        self.collective_rps = None;
         #[cfg(feature = "airframe-drag")]
         {
             self.accel_lp = None;
@@ -262,6 +273,31 @@ impl ControllerState {
         self.schedule_every_tick = on;
     }
 
+    /// Set the steady-state motor voltage full stick holds; 0 is the
+    /// battery reading.
+    ///
+    /// The stick sets a steady-state voltage, throttle × this, and the
+    /// collective holds the balanced motors at the speed it settles them
+    /// at, net of the affine linearizer.  A fixed voltage is converted to
+    /// duty at the battery reading like every other command, so the same
+    /// stick flies the same through the pack; while the pack is below it,
+    /// the top of the stick saturates.
+    pub fn set_full_stick_voltage(&mut self, volts: Volt) {
+        self.full_stick_v = volts.max(Volt::new(0.0));
+    }
+
+    /// Set the time constant the collective's motor speed follows the stick
+    /// with, driven through the reference model's motor dynamics; 0 leaves
+    /// the motors their own response to each step.
+    ///
+    /// Below the motors' own time constant the push to follow a step grows
+    /// as their ratio; once allocation clips it, the speed advances by what
+    /// the motors got, so the shortest settings fly full voltage until the
+    /// model has them there.
+    pub fn set_throttle_response(&mut self, tau: Seconds) {
+        self.throttle_response = tau.max(Seconds::new(0.0));
+    }
+
     /// Trace the feedback's schedule jitter into
     /// [`LqrTelemetry::schedule_jitter_v`], at the cost of a second
     /// interpolation of the feedback gains every tick.
@@ -270,6 +306,46 @@ impl ControllerState {
         if !on {
             self.schedule_rps_lp = None;
         }
+    }
+
+    /// The mean motor speed the collective holds this tick on its way to
+    /// `target` (see [`Self::set_throttle_response`]), the voltage that
+    /// moves the motors there from last tick's, and last tick's (`None`
+    /// with the response off).
+    fn shape_collective(&mut self, target: RotPerSec, model: &ReferenceModel, balance: [f32; 4],
+                        dt: Seconds) -> (RotPerSec, Volt, Option<RotPerSec>) {
+        if self.throttle_response <= Seconds::new(0.0) {
+            self.collective_rps = None;
+            return (target, Volt::new(0.0), None);
+        }
+        let prev = self.collective_rps.unwrap_or(target);
+        let k: f32 = (dt / (self.throttle_response + dt)).into();
+        let next = prev + k * (target - prev);
+        self.collective_rps = Some(next);
+        // δω[k+1] = ad·δω[k] + bd·δu about the speed at `next`: landing on
+        // it from `prev` takes δu = ad·(next − prev)/bd.
+        let push = [0, 1, 2, 3].map(|m| {
+            if model.bd_w[m] > RpsPerVolt::new(0.0) {
+                (next - prev) * (model.ad_ww[m] * balance[m]) / model.bd_w[m]
+            } else {
+                Volt::new(0.0)
+            }
+        });
+        (next, 0.25 * (push[0] + push[1] + push[2] + push[3]), Some(prev))
+    }
+
+    /// After allocation moved the collective off what [`Self::shape_collective`]
+    /// asked, advance its speed by what the motors got instead, so it
+    /// doesn't run ahead of them: one tick from `prev` at the reference
+    /// model's speed per volt, on the delivered collective's excess over the
+    /// one that holds `prev`.
+    fn settle_collective(&mut self, prev: RotPerSec, delivered: Volt, model: &ReferenceModel,
+                         gains: &GainStorage) {
+        let balance = gains.thrust_balance;
+        let (holding, n) = balanced_collective(balance, gains.motor_drag, &gains.affine, prev);
+        let gain = [0, 1, 2, 3].map(|m| model.bd_w[m] * (n[m] / balance[m]));
+        let gain = 0.25 * (gain[0] + gain[1] + gain[2] + gain[3]);
+        self.collective_rps = Some(prev + (delivered - holding) * gain);
     }
 
     /// This tick's battery reading, through the [`Self::set_battery_lpf`] filter.
@@ -499,10 +575,26 @@ impl ControllerState {
         let idle_v = (drag_fit.k_w * floor + drag_fit.k_w2 * floor * floor)
             .clamp(Volt::new(0.0), 0.5 * battery_v);
         let command = to_array(&total);
-        let pilot_collective = setpoint.throttle.clamp(0.0, 1.0) * battery_v;
-        let direction = balanced_direction(gains.thrust_balance, gains.motor_drag, &gains.affine,
-                                           pilot_collective.max(idle_v));
+        let full_stick_v = if self.full_stick_v > Volt::new(0.0) { self.full_stick_v } else { battery_v };
+        let steady_v = setpoint.throttle.clamp(0.0, 1.0) * full_stick_v;
+        let (balance, g) = (gains.thrust_balance, &gains.affine);
+        let mut shaped_from = None;
+        let (pilot_collective, direction) = match steady_speed(balance, drag_fit, steady_v) {
+            Some(target) => {
+                let (w_bar, push, prev) = self.shape_collective(target, &interp.ref_model, balance, dt);
+                shaped_from = prev;
+                let (c, _) = balanced_collective(balance, drag_fit, g, w_bar);
+                let (_, n) = balanced_collective(balance, drag_fit, g, w_bar.max(floor));
+                (c + push, n)
+            }
+            None => (steady_v, balanced_direction(balance, drag_fit, g, steady_v.max(idle_v))),
+        };
         let alloc = allocate(command, direction, pilot_collective, idle_v, battery_v);
+        if let Some(prev) = shaped_from
+            && alloc.collective_v != pilot_collective
+        {
+            self.settle_collective(prev, alloc.collective_v, &interp.ref_model, gains);
+        }
         let output = ControlOutput {
             motor_duty: alloc.voltage.map(|v| f32::from(v / battery_v).clamp(0.0, 1.0)),
         };

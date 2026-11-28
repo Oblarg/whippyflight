@@ -1,6 +1,6 @@
 //! Tests for the motor allocator.
 
-use whippyflight_control::allocation::{allocate, balanced_direction};
+use whippyflight_control::allocation::{allocate, balanced_collective, balanced_direction, steady_speed};
 use whippyflight_control::gains::MotorDrag;
 use whippyflight_control::types::{RotPerSec, Volt, VoltPerRps, VoltPerRpsSq};
 
@@ -147,4 +147,26 @@ fn uniform_balance_gives_uniform_direction() {
     assert_eq!(balanced_direction([1.0; 4], MotorDrag::ZERO, &no_affine, Volt::new(4.0)), [1.0; 4]);
     let n = balanced_direction([1.0; 4], DRAG, &affine(), Volt::new(4.0));
     assert!(n.iter().all(|x| (x - 1.0).abs() < 1e-5), "{n:?}");
+}
+
+#[test]
+fn collective_holds_speeds_whose_steady_state_averages_the_stick() {
+    // c·nᵢ − k_ω²·ωᵢ² (the linearizer) is ωᵢ's steady-state voltage, and
+    // those voltages average the requested one.
+    let MotorDrag { k_w, k_w2 } = DRAG;
+    for v in [0.5f32, 2.0, 8.0].map(Volt::new) {
+        let w_bar = steady_speed(BALANCE, DRAG, v).unwrap();
+        let (c, n) = balanced_collective(BALANCE, DRAG, &affine(), w_bar);
+        let mut mean = Volt::new(0.0);
+        for i in 0..4 {
+            let w = BALANCE[i] * w_bar;
+            let steady = k_w * w + k_w2 * w * w;
+            assert!((c * n[i] - k_w2 * w * w - steady).abs() < 1e-4 * v, "{v:?}: motor {i}");
+            mean += 0.25 * steady;
+        }
+        assert!((mean - v).abs() < 1e-4 * v, "{v:?}: {mean:?}");
+        let m = balanced_direction(BALANCE, DRAG, &affine(), c);
+        assert!((0..4).all(|i| (n[i] - m[i]).abs() < 1e-5), "{v:?}: {n:?} vs {m:?}");
+    }
+    assert_eq!(steady_speed(BALANCE, MotorDrag::ZERO, Volt::new(4.0)), None);
 }

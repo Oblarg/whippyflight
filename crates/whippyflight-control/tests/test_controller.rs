@@ -545,3 +545,151 @@ fn throttle_maps_to_collective() {
     assert!((out_mid.motor_duty[0] - 0.50).abs() < 1e-4);
     assert!((out_high.motor_duty[0] - 1.00).abs() < 1e-4);
 }
+
+// =========================================================================
+// Collective
+// =========================================================================
+
+const K_W: f32 = 1e-3;
+const K_W2: f32 = 4e-6;
+/// Per-tick speed per volt of a motor with k_α = 2.12e-4 V·s/rot.
+const BD_W: f32 = 0.59;
+/// Steady-state motor voltage V = k_ω·ω + k_ω²·ω².
+fn steady_volts(w: f32) -> f32 {
+    K_W * w + K_W2 * w * w
+}
+
+/// No feedback, motor drag (K_W, K_W2) with gen_wfg's linearizer, and a
+/// reference model whose motors decay as the linearized loop does at
+/// `op_rps`.
+fn load_motor_gains(op_rps: f32) -> GainStorage {
+    let mut spec = BlobSpec::new(2);
+    spec.dt = bytemuck::cast(DT);
+    spec.motor_drag = [K_W, K_W2];
+    for i in 0..4 {
+        spec.affine[i * 5] = -K_W2;
+    }
+    let ad = 1.0 - BD_W * (K_W + 4.0 * K_W2 * op_rps);
+    for g in 0..2 {
+        for m in 0..4 {
+            spec.ref_motor[g * REF_MOTOR_WIDTH + m * REF_MOTOR_SLOTS + 3] = ad;
+            spec.ref_motor[g * REF_MOTOR_WIDTH + m * REF_MOTOR_SLOTS + 7] = BD_W;
+        }
+    }
+    let mut storage = GainStorage::new();
+    assert_eq!(load_gains(common::static_blob(&spec.encode()), &mut storage), GainLoadResult::Ok);
+    storage
+}
+
+/// The speed V settles a motor at in steady state.
+fn settled_rps(v: f32) -> f32 {
+    (-K_W + (K_W * K_W + 4.0 * K_W2 * v).sqrt()) / (2.0 * K_W2)
+}
+
+/// The stick sets the motors' steady-state voltage, throttle × the full
+/// stick voltage, whatever the battery reads.
+#[test]
+fn stick_sets_steady_state_voltage() {
+    let gains = load_motor_gains(390.0);
+    let setpoint = make_setpoint([0.0; 3].map(RotPerSec::new), 0.25);
+    for battery in [4.2, 3.6] {
+        let mut ctrl = ControllerState::new();
+        ctrl.set_full_stick_voltage(Volt::new(4.0));
+        let mut sensors = make_sensors([0.0; 3].map(RotPerSec::new), Volt::new(battery));
+        sensors.motor_rps = [RotPerSec::new(settled_rps(1.0)); 4];
+        let out = ctrl.update(&sensors, &setpoint, &gains);
+        for d in out.motor_duty {
+            let v = d * battery;
+            assert!((v - steady_volts(settled_rps(1.0))).abs() < 1e-3, "battery {battery}: {v} V");
+        }
+    }
+}
+
+/// Ticks for a motor following the controller's voltage to cover 63% of a
+/// small stick step, the throttle response `tau` set (0 is off).
+fn step_rise_ticks(tau: Seconds) -> usize {
+    let gains = load_motor_gains(390.0);
+    let mut ctrl = ControllerState::new();
+    ctrl.set_full_stick_voltage(Volt::new(4.0));
+    ctrl.set_throttle_response(tau);
+    let mut sensors = make_sensors([0.0; 3].map(RotPerSec::new), Volt::new(4.2));
+    let mut w = settled_rps(1.0);
+    let goal = settled_rps(1.04);
+    for tick in 0..2000 {
+        let throttle = if tick < 100 { 0.25 } else { 0.26 };
+        sensors.motor_rps = [RotPerSec::new(w); 4];
+        let out = ctrl.update(&sensors, &make_setpoint([0.0; 3].map(RotPerSec::new), throttle), &gains);
+        let v = out.motor_duty[0] * 4.2;
+        w += BD_W * (v - steady_volts(w));
+        if tick >= 100 && w - settled_rps(1.0) > 0.63 * (goal - settled_rps(1.0)) {
+            return tick - 100;
+        }
+    }
+    panic!("never rose");
+}
+
+#[test]
+fn throttle_response_sets_speed_rise_time() {
+    let natural = step_rise_ticks(Seconds::new(0.0));
+    let fast = step_rise_ticks(Seconds::new(0.001));
+    let slow = step_rise_ticks(Seconds::new(0.01));
+    let tau_ticks = |tau: f32| tau / 0.000125;
+    assert!(natural > 20, "natural {natural}");
+    assert!((fast as f32 - tau_ticks(0.001)).abs() <= 2.0, "fast {fast}");
+    assert!((slow as f32 - tau_ticks(0.01)).abs() <= 0.1 * tau_ticks(0.01), "slow {slow}");
+}
+
+/// The battery floor bounds the collective's compensation as it does the
+/// attitude commands': below it, the throttle stops pulling more duty.
+#[test]
+fn battery_floor_stops_collective_compensation() {
+    let gains = load_motor_gains(390.0);
+    let setpoint = make_setpoint([0.0; 3].map(RotPerSec::new), 0.25);
+    let duty = |reading: f32| {
+        let mut ctrl = ControllerState::new();
+        ctrl.set_full_stick_voltage(Volt::new(4.0));
+        ctrl.set_min_battery(Volt::new(3.5));
+        let mut sensors = make_sensors([0.0; 3].map(RotPerSec::new), Volt::new(reading));
+        sensors.motor_rps = [RotPerSec::new(settled_rps(1.0)); 4];
+        ctrl.update(&sensors, &setpoint, &gains).motor_duty
+    };
+    assert!(duty(3.8)[0] > duty(4.2)[0]);
+    assert_eq!(duty(3.2), duty(3.5));
+    assert!((duty(3.2)[0] * 3.5 - steady_volts(settled_rps(1.0))).abs() < 1e-3);
+}
+
+/// Ticks to cover 63% of a stick step from 0.25 to `to` that saturates
+/// the collective, and the highest speed on the way, as a share of the step.
+fn saturated_step(tau: Seconds, to: f32) -> (usize, f32) {
+    let gains = load_motor_gains(390.0);
+    let mut ctrl = ControllerState::new();
+    ctrl.set_full_stick_voltage(Volt::new(4.0));
+    ctrl.set_throttle_response(tau);
+    let mut sensors = make_sensors([0.0; 3].map(RotPerSec::new), Volt::new(4.2));
+    let (from, goal) = (settled_rps(1.0), settled_rps(4.0 * to));
+    let (mut w, mut rise, mut peak) = (from, None, from);
+    for tick in 0..4000 {
+        let throttle = if tick < 100 { 0.25 } else { to };
+        sensors.motor_rps = [RotPerSec::new(w); 4];
+        let out = ctrl.update(&sensors, &make_setpoint([0.0; 3].map(RotPerSec::new), throttle), &gains);
+        w += BD_W * (out.motor_duty[0] * 4.2 - steady_volts(w));
+        peak = peak.max(w);
+        if tick >= 100 && rise.is_none() && w - from > 0.63 * (goal - from) {
+            rise = Some(tick - 100);
+        }
+    }
+    (rise.expect("never rose"), (peak - from) / (goal - from))
+}
+
+/// Past where allocation clips the push, a shorter response keeps getting
+/// faster (full voltage until the model has the motors there) rather than
+/// falling back to the motors' own, and doesn't overshoot.
+#[test]
+fn saturated_throttle_response_flies_full_voltage() {
+    let (natural, _) = saturated_step(Seconds::new(0.0), 0.35);
+    let (clipped, clipped_peak) = saturated_step(Seconds::new(0.002), 0.35);
+    let (instant, instant_peak) = saturated_step(Seconds::new(0.000125), 0.35);
+    assert!(instant <= clipped && clipped < natural, "{instant} {clipped} {natural}");
+    assert!(3 * instant < natural, "{instant} vs {natural}");
+    assert!(clipped_peak < 1.02 && instant_peak < 1.02, "{clipped_peak} {instant_peak}");
+}

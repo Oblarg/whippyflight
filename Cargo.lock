@@ -413,7 +413,7 @@ dependencies = [
 
 [[package]]
 name = "whippyflight-control"
-version = "0.1.0"
+version = "0.2.1"
 dependencies = [
  "bytemuck",
  "libm",
@@ -424,7 +424,7 @@ dependencies = [
 
 [[package]]
 name = "whippyflight-design"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nalgebra",
  "serde_json",
@@ -436,7 +436,7 @@ dependencies = [
 
 [[package]]
 name = "whippyflight-fit"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nalgebra",
  "rustfft",
@@ -448,7 +448,7 @@ dependencies = [
 
 [[package]]
 name = "whippyflight-sim"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "serde_json",

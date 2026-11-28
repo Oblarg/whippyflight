@@ -1,7 +1,7 @@
 [package]
 name = "whippyflight-fit"
 description = "The whippyflight plant fit from Betaflight blackbox logs: log decoding, the regressions, fit diagnostics and sensor-noise extraction"
-keywords = ["blackbox", "betaflight", "system-identification", "multirotor"]
+keywords = ["blackbox", "betaflight", "identification", "multirotor"]
 categories = ["science::robotics"]
 readme = "README.md"
 version.workspace = true

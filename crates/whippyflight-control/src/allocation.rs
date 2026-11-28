@@ -71,19 +71,56 @@ pub fn balanced_direction(
     affine: &[VoltPerRpsSq; 16],
     collective_v: Volt,
 ) -> [f32; 4] {
+    let q = net_curvature(balance, motor_drag, affine);
+    let w_bar = mean_speed(mean(q), motor_drag.k_w * mean(balance), collective_v)
+        .unwrap_or(RotPerSec::new(0.0));
+    direction_at(balance, motor_drag.k_w, q, w_bar)
+}
+
+/// Mean speed ω̄ at which the balanced motors (ωᵢ = bᵢ·ω̄) average
+/// `steady_v` in steady state, V = k_ω·ω + k_ω²·ω²; `None` without motor
+/// drag.
+pub fn steady_speed(balance: [f32; 4], motor_drag: MotorDrag, steady_v: Volt) -> Option<RotPerSec> {
     let MotorDrag { k_w, k_w2 } = motor_drag;
+    mean_speed(k_w2 * mean(balance.map(|b| b * b)), k_w * mean(balance), steady_v)
+}
+
+/// The collective `c` that holds the balanced motors at mean speed `w_bar`
+/// in steady state, net of the affine linearizer (see
+/// [`balanced_direction`]), and its direction n.
+pub fn balanced_collective(
+    balance: [f32; 4],
+    motor_drag: MotorDrag,
+    affine: &[VoltPerRpsSq; 16],
+    w_bar: RotPerSec,
+) -> (Volt, [f32; 4]) {
+    let q = net_curvature(balance, motor_drag, affine);
+    let c = mean([0, 1, 2, 3].map(|i| (motor_drag.k_w * balance[i] + q[i] * w_bar) * w_bar));
+    (c, direction_at(balance, motor_drag.k_w, q, w_bar))
+}
+
+/// qᵢ of [`balanced_direction`].
+fn net_curvature(balance: [f32; 4], motor_drag: MotorDrag, affine: &[VoltPerRpsSq; 16]) -> [VoltPerRpsSq; 4] {
     let b2 = balance.map(|b| b * b);
-    let q = [0, 1, 2, 3].map(|i| {
-        k_w2 * b2[i] - (0..4).fold(VoltPerRpsSq::new(0.0), |sum, j| sum + affine[i * 4 + j] * b2[j])
-    });
-    let (a, lin, c) = (mean(q), k_w * mean(balance), collective_v.max(Volt::new(0.0)));
-    let w_bar = if a > VoltPerRpsSq::new(0.0) {
-        2.0 * c / (lin + (lin * lin + 4.0 * a * c).sqrt())
+    [0, 1, 2, 3].map(|i| {
+        motor_drag.k_w2 * b2[i] - (0..4).fold(VoltPerRpsSq::new(0.0), |sum, j| sum + affine[i * 4 + j] * b2[j])
+    })
+}
+
+/// The ω̄ ≥ 0 with a·ω̄² + lin·ω̄ = v; `None` if neither term is positive.
+fn mean_speed(a: VoltPerRpsSq, lin: VoltPerRps, v: Volt) -> Option<RotPerSec> {
+    let v = v.max(Volt::new(0.0));
+    if a > VoltPerRpsSq::new(0.0) {
+        Some(2.0 * v / (lin + (lin * lin + 4.0 * a * v).sqrt()))
     } else if lin > VoltPerRps::new(0.0) {
-        c / lin
+        Some(v / lin)
     } else {
-        RotPerSec::new(0.0)
-    };
+        None
+    }
+}
+
+/// n at mean speed `w_bar`, from the voltages Vᵢ(ω̄) of [`balanced_direction`].
+fn direction_at(balance: [f32; 4], k_w: VoltPerRps, q: [VoltPerRpsSq; 4], w_bar: RotPerSec) -> [f32; 4] {
     // Vᵢ/ω̄, which has n's direction.
     let v = [0, 1, 2, 3].map(|i| k_w * balance[i] + q[i] * w_bar);
     let v_mean = mean(v);
