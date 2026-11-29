@@ -7,6 +7,8 @@ whippyflight-design gen FIT.json gains.wfg [options]   # one blob
 whippyflight-design front FIT.json OUT_DIR [options]   # a front of blobs and its front.json index (--yaw for the yaw weights)
 ```
 
+Both read the fit's `diagnostics.json` (turbulence) and its sensor noise (`noise.bin`, `noise.json`) from FIT.json's directory.
+
 - `fit`: the plant-fit coefficient JSON.
 - `plant`: the rate and motor-speed model linearized at a motor speed, discretized and augmented with the integral and derivative states.
 - `lqr`: excursion weights and the structured LQR solve.
@@ -15,7 +17,7 @@ whippyflight-design front FIT.json OUT_DIR [options]   # a front of blobs and it
 - `front`: the Pareto front of the rate and integral weights for pitch/roll or yaw.
 - `par`: parallel map with progress and cancellation.
 
-Axes and units follow whippyflight-control (FRD, rot/s, motors by firmware index). Coefficient JSONs and noise recordings come from a firmware's fit tools, such as `whippyflight-betaflight`.
+Axes and units follow whippyflight-control (FRD, rot/s, motors by firmware index). Coefficient JSONs and noise recordings come from a firmware's fit tools, such as [whippyflight-fit](https://crates.io/crates/whippyflight-fit).
 
 ## License
 

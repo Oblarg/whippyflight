@@ -7,7 +7,7 @@ Host-side simulation for [whippyflight-control](https://crates.io/crates/whippyf
 - `margin`: delay margin, disturbance-kick recovery, trim and hover roughness.
 - `noise`: replay of recorded gyro and motor-speed noise, the motor-speed noise optionally following each motor's speed.
 
-Axes and units follow whippyflight-control (FRD, rot/s, motors by firmware index). Coefficient JSONs and noise recordings come from the [whippyflight](https://github.com/Oblarg/whippyflight) Python tools.
+Axes and units follow whippyflight-control (FRD, rot/s, motors by firmware index). Coefficient JSONs and noise recordings come from a firmware's fit tools, such as [whippyflight-fit](https://crates.io/crates/whippyflight-fit).
 
 ## License
 

@@ -12,7 +12,7 @@ WhippyFlight replaces Betaflight's PIDs with a gain-scheduled LQR controller fit
 
 - [Rust](https://rustup.rs)
 - [Node.js 24](https://nodejs.org) (or `nvm install 24`)
-- [Python 3.11 or newer](https://www.python.org/downloads/) (macOS: python.org or Homebrew; Apple's `/usr/bin/python3` is too old)
+- Optionally, [Python 3.11 or newer](https://www.python.org/downloads/) to save plots as images (macOS: python.org or Homebrew; Apple's `/usr/bin/python3` is too old)
 - Tauri's [system dependencies](https://v2.tauri.app/start/prerequisites/) (Xcode command-line tools on macOS, Visual Studio C++ build tools on Windows)
 
 ## Configurator
@@ -24,7 +24,7 @@ npm ci
 npm run tauri:dev     # or `npm run tauri:build` for an installable app
 ```
 
-On the WhippyFlight tab, press **Set up** next to Python once. It makes a Python environment in the app's data folder and installs the fitting tools from PyPI.
+Fitting and gain design run inside the Configurator. To save plots as images, press **Set up** next to Python once on the WhippyFlight tab; it makes a Python environment in the app's data folder and installs the plotting tools from PyPI.
 
 ## Firmware
 

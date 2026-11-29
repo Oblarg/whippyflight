@@ -8,8 +8,9 @@ A gain-scheduled LQR attitude-rate controller for quadrotors.
 | `crates/whippyflight-control` | The controller: `no_std`, no allocation, no globals. |
 | `crates/whippyflight-sim` | Nonlinear plant, flick and delay-margin evaluations, sensor-noise replay. |
 | `crates/whippyflight-design` | Gain design: structured LQR, gain blobs, Pareto fronts of the LQR weights. |
-| `python/whippyflight` | Gain generation (`gen_wfg`), coefficient frames, flick and gain plots. |
-| `adapters/betaflight` | Betaflight tools: blackbox decoding, plant fit, noise extraction, SITL harness. |
+| `crates/whippyflight-fit` | Plant fit from Betaflight blackbox logs: decoding, regressions, diagnostics, noise extraction. |
+| `python/whippyflight` | The test pipeline's gain generator (`gen_wfg`), coefficient frames, flick and gain plots. |
+| `adapters/betaflight` | Betaflight tools: fit and occupancy plots, voltage roughness by source, SITL harness. |
 | `fixtures` | Fitted airframes, noise recordings, the test blob, the eval baseline. |
 | `tools` | Test pipeline, LQR weight sweeps, venv requirements. |
 
@@ -25,7 +26,7 @@ A gain-scheduled LQR attitude-rate controller for quadrotors.
 
 **Gain blob (`.wfg`).** A 32-byte header, parameter blocks ending in the layout, `u16`-quantized gain tables over an N⁴ motor-speed grid, and a CRC32; the format is documented in `crates/whippyflight-control/src/gains.rs`. `load_gains` validates it and returns a `GainLoadResult`. Tables are read in place, so the blob must stay in static, 4-byte-aligned memory while loaded.
 
-**Coefficient JSON.** The plant fit `gen_wfg` reads, in the same axes. Arms (`pitch.dFront`/`dBack`, `roll.dLeft`/`dRight`) are physical, and a `frame` block lists each firmware motor in index order:
+**Coefficient JSON.** The plant fit `whippyflight-fit` writes and the gain generators read, in the same axes. Arms (`pitch.dFront`/`dBack`, `roll.dLeft`/`dRight`) are physical, and a `frame` block lists each firmware motor in index order:
 
 ```json
 "frame": {
@@ -41,28 +42,33 @@ A gain-scheduled LQR attitude-rate controller for quadrotors.
 
 ## Adapters
 
-An adapter is the controller's HAL. Each loop it passes sensor data (`SensorData`), throttle and the setpoint target to `ControllerState::update_with_target` and writes out the returned duties. It also converts units and axes both ways, stores the blob and loads it with `gains::load_gains` (checking `GainStorage::layout` against its mixer), feeds RX packets to `setpoint::SetpointEstimator`, and resets the controller on disarm.
+An adapter is the controller's HAL. It feeds RX packets (rate setpoint and throttle) to `setpoint::SetpointEstimator`; each loop it passes sensor data (`SensorData`) and the estimator's setpoint, throttle and target to `ControllerState::update_with_target` and writes out the returned duties. It also converts units and axes both ways, stores the blob and loads it with `gains::load_gains` (checking `GainStorage::layout` against its mixer), and resets the controller on disarm.
 
 The Betaflight adapter (`src/main/flight/whippyflight` in the Betaflight tree) is the reference; build the firmware with `OPTIONS=USE_WHIPPYFLIGHT`.
 
+## Fitting and gains
+
+Fit a Betaflight log (the CLI dump records mixer and motor direction), extract its sensor noise, then design gains. The design reads the diagnostics and noise beside the fit:
+
+```sh
+mkdir fit
+cargo run --release -p whippyflight-fit -- fit LOG.bbl -o fit/coefficients.json \
+    --dump cli_dump.txt --diagnostics fit/diagnostics.json
+cargo run --release -p whippyflight-fit -- noise LOG.bbl fit/noise.bin --json fit/noise.json \
+    --fit fit/coefficients.json --diagnostics fit/diagnostics.json
+cargo run --release -p whippyflight-design -- gen fit/coefficients.json gains.wfg --resolution 4 --idle-rps 180
+```
+
+The Betaflight Configurator's WhippyFlight tab runs the same pipeline in-process.
+
 ## Python
 
-Python 3.11+, from the repo root:
+Plots, and the test pipeline below. Python 3.11+, from the repo root:
 
 ```sh
 python3 -m venv tools/.venv
 tools/.venv/bin/pip install -r tools/requirements.txt
 ```
-
-Fit a Betaflight log (the CLI dump records mixer and motor direction), then generate gains:
-
-```sh
-cargo run --release -p whippyflight-fit -- fit LOG.bbl -o FIT.json --dump cli_dump.txt
-tools/.venv/bin/python -m whippyflight.gen_wfg FIT.json gains.wfg \
-    --dt 1.25e-4 --resolution 4 --idle-rps 180
-```
-
-The Betaflight Configurator's WhippyFlight tab runs the same pipeline.
 
 ## Testing
 
