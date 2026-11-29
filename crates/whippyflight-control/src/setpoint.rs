@@ -18,6 +18,11 @@
 //! steps the slope at each one, which the jerk limit turns into voltage
 //! roughness.
 //!
+//! The throttle, when packets carry it
+//! ([`SetpointEstimator::packet_with_throttle`]), follows the same curve
+//! ([`SetpointEstimator::throttle`]), unlimited: allocation, not a target
+//! bound, keeps the collective inside what the motors have.
+//!
 //! The control points are slots one period apart.  A period that passes
 //! without a packet fills its slot with the last value, as a repeated
 //! packet would; a packet within half a period of that slot takes it over.
@@ -78,6 +83,10 @@ pub struct SetpointEstimator {
     period_s: Seconds,
     /// The last three slots per axis, oldest first.
     packets: [[RotPerSec; 3]; 3],
+    /// The throttle's slots, alongside `packets`.
+    throttle_packets: [f32; 3],
+    /// The throttle on the curve at the last tick.
+    throttle: f32,
     packet_us: Micros,
     /// Slots since the last packet that it filled.
     held: u8,
@@ -98,6 +107,8 @@ impl SetpointEstimator {
             brake: 1.0,
             period_s: Seconds::new(0.0),
             packets: [[RotPerSec::new(0.0); 3]; 3],
+            throttle_packets: [0.0; 3],
+            throttle: 0.0,
             packet_us: Micros::new(0),
             held: 0,
             raw: [RotPerSec::new(0.0); 3],
@@ -132,6 +143,11 @@ impl SetpointEstimator {
     /// A new RX packet: raw (unsmoothed) setpoint [roll, pitch, yaw], its
     /// arrival time, and the current RX period estimate.
     pub fn packet(&mut self, rate: [RotPerSec; 3], time: Micros, rx_period: Seconds) {
+        self.packet_with_throttle(rate, self.throttle_packets[2], time, rx_period);
+    }
+
+    /// [`Self::packet`] with the packet's throttle (0..1).
+    pub fn packet_with_throttle(&mut self, rate: [RotPerSec; 3], throttle: f32, time: Micros, rx_period: Seconds) {
         self.raw = rate;
         if rx_period <= Seconds::new(0.0) {
             return;
@@ -140,15 +156,24 @@ impl SetpointEstimator {
         let held = self.held as f32 * self.period_s;
         if !self.seeded || gap > MAX_HOLD_PERIODS as f32 * self.period_s {
             self.packets = [rate; 3];
+            self.throttle_packets = [throttle; 3];
             self.seeded = true;
         } else if self.held > 0 && gap - held < 0.5 * self.period_s {
             self.packets[2] = rate;
+            self.throttle_packets[2] = throttle;
         } else {
             self.packets = [self.packets[1], self.packets[2], rate];
+            self.throttle_packets = [self.throttle_packets[1], self.throttle_packets[2], throttle];
         }
         self.period_s = rx_period;
         self.packet_us = time;
         self.held = 0;
+    }
+
+    /// The throttle on the curve at the last [`Self::tick`]; 0 before the
+    /// first packet.
+    pub fn throttle(&self) -> f32 {
+        self.throttle
     }
 
     /// The last packet's rate setpoint, as received.
@@ -164,15 +189,19 @@ impl SetpointEstimator {
         let since: f32 = (elapsed(self.packet_us, now) / self.period_s).into();
         while since - self.held as f32 >= 1.0 && self.held < MAX_HOLD_PERIODS {
             self.packets = [self.packets[1], self.packets[2], self.packets[2]];
+            self.throttle_packets = [self.throttle_packets[1], self.throttle_packets[2], self.throttle_packets[2]];
             self.held += 1;
         }
         let u = (since - self.held as f32).clamp(0.0, 1.0);
+        let weights = [0.5 * (1.0 - u) * (1.0 - u), 0.5 + u - u * u, 0.5 * u * u];
+        let [t_old, t_mid, t_new] = self.throttle_packets;
+        self.throttle = weights[0] * t_old + weights[1] * t_mid + weights[2] * t_new;
         let [old, mid, new] = self.packets;
         let mut rate = [RotPerSec::new(0.0); 3];
         let mut target = [RotPerSec::new(0.0); 3];
         let step = self.max_slew * dt;
         for i in 0..3 {
-            rate[i] = 0.5 * (1.0 - u) * (1.0 - u) * old[i] + (0.5 + u - u * u) * mid[i] + 0.5 * u * u * new[i];
+            rate[i] = weights[0] * old[i] + weights[1] * mid[i] + weights[2] * new[i];
             let wanted = rate[i];
             target[i] = if !self.target_valid {
                 wanted

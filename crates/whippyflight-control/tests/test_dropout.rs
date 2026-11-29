@@ -79,3 +79,19 @@ fn a_dropout_mid_ramp_continues_from_the_output() {
     assert!((at(17) - before).abs() < 1e-5, "{} vs {before}", at(17));
     assert_eq!(at(29), 1.0);
 }
+
+/// The throttle ramps over a dropout alongside the rate.
+#[test]
+fn throttle_ramps_alongside_the_rate() {
+    let mut ramp = DropoutRamp::new();
+    ramp.set_cap(Seconds::new(0.05));
+    let mut out = Vec::new();
+    for n in (0..20u32).filter(|n| ![10, 11, 12].contains(n)) {
+        let step = if n >= 11 { 1.0 } else { 0.0 };
+        let (rate, throttle) = ramp.packet_with_throttle(roll(step), 0.2 + 0.5 * step, micros(n as f32 * PERIOD), PERIOD);
+        out.push((n, f32::from(rate[0] / RotPerSec::new(1.0)), throttle));
+    }
+    for (n, rate, throttle) in out {
+        assert!((throttle - (0.2 + 0.5 * rate)).abs() < 1e-5, "packet {n}: {rate} {throttle}");
+    }
+}

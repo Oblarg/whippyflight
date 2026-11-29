@@ -315,3 +315,32 @@ fn condition_holds_the_target_at_the_reachable() {
     ahead.condition(Some(roll(at + RotPerSec::new(0.1))));
     assert_eq!(next(&mut ahead), free, "not pushed forward");
 }
+
+/// The throttle rides the same spline: a ramp 1.5 periods late, unlimited,
+/// and holding through a missed packet like the rates.
+#[test]
+fn throttle_follows_the_spline() {
+    let mut est = SetpointEstimator::new();
+    let slope = 50.0; // per second, far past any rate bound
+    let mut last = 0.0;
+    for n in 0..100u32 {
+        let t_packet = n as f32 * PERIOD;
+        let throttle = (slope * f32::from(t_packet / Seconds::new(1.0))).min(1.0);
+        est.packet_with_throttle(roll(ZERO), throttle, micros(t_packet), PERIOD);
+        for k in 0..ticks_per_packet() {
+            let t = t_packet + k as f32 * DT;
+            est.tick(micros(t), DT);
+            if n == 5 && k == 0 {
+                let want = slope * f32::from((t - 1.5 * PERIOD) / Seconds::new(1.0));
+                assert!((est.throttle() - want).abs() < 1e-5, "{} vs {want}", est.throttle());
+            }
+            last = est.throttle();
+        }
+    }
+    assert!((last - 1.0).abs() < 1e-6, "{last}");
+
+    // A packet without a throttle holds the last one.
+    est.packet(roll(ZERO), micros(100.0 * PERIOD), PERIOD);
+    est.tick(micros(101.0 * PERIOD), DT);
+    assert!((est.throttle() - 1.0).abs() < 1e-6);
+}
