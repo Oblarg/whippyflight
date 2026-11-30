@@ -182,7 +182,7 @@ fn explained(flight: &Flight, fit: &Stored, lo: usize, hi: usize) -> Result<Opti
     let t: Vec<f64> = flight.t[lo..hi].iter().map(|&t| value!(t, s)).collect();
     let mut rates: [Vec<f64>; 3] = Default::default();
     for (a, &axis) in GYRO_AXES.iter().enumerate() {
-        let r = rows::rows(&clean, axis, &fit.arms, fit.map, &fit.drag, Select { gated: false, window: None });
+        let r = rows::rows(&clean, axis, &fit.arms, fit.map, &fit.drag, Select { gated: false, window: None, threshold: None });
         let pred = &r.x * fit.beta(axis, &r.names)?;
         let mut alpha = vec![f64::NAN; flight.len()];
         for (&c, &p) in r.center.iter().zip(pred.iter()) {

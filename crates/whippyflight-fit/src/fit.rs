@@ -14,6 +14,14 @@
 //! DRAG_MIN_HELDOUT_R2. Held-out R² is pooled over folds that stay within one
 //! flight: props and motors change between flights, and across flights the
 //! drag terms absorb that instead.
+//!
+//! Gates: in a closed loop the motors' split also holds the quad against
+//! torques the model lacks, which pulls least squares' thrust coefficient
+//! toward zero; the pilot's hard moves swamp that, and a stricter gate keeps
+//! more of them. Each rate axis takes the loosest gate whose thrust
+//! coefficient no stricter one exceeds by more than GATE_SE standard errors,
+//! counted per window (overlapping rows aren't independent). An axis that
+//! only settles at the strictest is unsettled: too few hard moves.
 
 use nalgebra::{DMatrix, DVector};
 use whippyunits::{quantity, value};
@@ -23,7 +31,7 @@ use crate::json::J;
 use crate::motors::{self, MotorModel};
 use crate::num;
 use crate::obj;
-use crate::rows::{self, ARM_AXES, AXES, Arms, Axis, DRAG_LP, RATE_AXES, Rows, Select};
+use crate::rows::{self, ARM_AXES, AXES, Arms, Axis, DRAG_LP, Gates, RATE_AXES, Rows, Select};
 use crate::units::*;
 
 /// The output's "motor_speed": the unit its motor speeds are in.
@@ -36,6 +44,9 @@ const DRAG_FOLDS: usize = 4;
 /// The longest voltage-to-telemetry and voltage-to-airframe delays tried.
 const DELAY_SCAN: Time = quantity!(0.010, s);
 const ARM_PROFILE: [f64; 5] = [0.8, 0.9, 1.0, 1.1, 1.25];
+/// The gate scan: from each axis's own threshold in GATE_STEP while rows remain.
+const GATE_STEP: f64 = 0.05;
+const GATE_SE: f64 = 2.0;
 
 /// --drag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,8 +117,68 @@ pub fn arm_ratio(x: &DMatrix<f64>, y: &DVector<f64>) -> (f64, f64) {
     (-cn / cp, var.sqrt())
 }
 
+/// Each rate axis's gate (see the module docs).
+pub fn choose_gates(flights: &[Flight], given: &Arms, report: &Report) -> Gates {
+    let mut gates = Gates::default();
+    let every = Select { gated: false, window: None, threshold: None };
+    let mut shown = vec![];
+    for axis in RATE_AXES {
+        let mut parts = vec![];
+        let mut excitation = vec![];
+        let mut windows = 0.0;
+        for f in flights {
+            let r = match axis {
+                Axis::Yaw => rows::rows(f, axis, given, VoltsMap::R, &[], every),
+                _ => rows::split_rows(f, axis, false, every),
+            };
+            let rate: Vec<f64> = r.x.column(0).iter().map(|v| v.abs()).collect();
+            if rate.is_empty() {
+                continue;
+            }
+            let scale = num::percentile(&rate, rows::EXCITATION_PERCENTILE);
+            excitation.extend(rate.iter().map(|v| v / scale));
+            windows += (rows::window(f, axis) * r.len()) as f64;
+            parts.push(r);
+        }
+        let all = rows::stack_rows(parts);
+        let per_window = (windows / all.len().max(1) as f64).sqrt();
+        let top = excitation.iter().copied().fold(0.0, f64::max);
+        let grid: Vec<f64> = (0..).map(|i| axis.threshold() + GATE_STEP * i as f64).take_while(|&t| t < top).collect();
+        let fits: Vec<(f64, f64, f64)> = grid
+            .iter()
+            .filter_map(|&t| {
+                let keep: Vec<bool> = excitation.iter().map(|&e| e > t).collect();
+                let (x, y) = num::select_rows(&all.x, &all.y, &keep);
+                if y.len() <= x.ncols() + 1 {
+                    return None;
+                }
+                let x = match axis {
+                    Axis::Yaw => x,
+                    _ => {
+                        let (p, n) = given.pinned(axis).unwrap_or_else(|| (1.0, arm_ratio(&x, &y).0));
+                        DMatrix::from_columns(&[x.column(0).into_owned(), rows::arm_column(&x, p, n)])
+                    }
+                };
+                let (b, se, _) = num::ols(&x, &y);
+                (b[1].is_finite() && se[1].is_finite()).then(|| (t, b[1].abs(), se[1] * per_window))
+            })
+            .collect();
+        let pick = (0..fits.len()).find(|&i| fits[i + 1..].iter().all(|&(_, b, se)| b - fits[i].1 <= GATE_SE * se));
+        if let Some(i) = pick {
+            gates.set(axis, fits[i].0, i + 1 < fits.len());
+        }
+        let t = gates.threshold(axis);
+        shown.push(format!("{} {t:.2}{}", axis.name(), if gates.settled(axis) { "" } else { " (unsettled)" }));
+    }
+    (report.say)(&format!("gates: {}", shown.join(", ")));
+    if RATE_AXES.iter().any(|&a| !gates.settled(a)) {
+        (report.say)("warning: an unsettled gate's thrust coefficient still grows at the strictest gate; fly harder moves on that axis");
+    }
+    gates
+}
+
 /// Arm lengths not pinned in `arms` from the best-fit ratio; per-axis stats.
-fn fit_arms(flights: &[Flight], arms: &Arms, drag: &[Axis], report: &Report) -> (Arms, J) {
+fn fit_arms(flights: &[Flight], arms: &Arms, drag: &[Axis], gates: &Gates, report: &Report) -> (Arms, J) {
     let mut arms = *arms;
     let mut stats = J::obj();
     for axis in ARM_AXES {
@@ -115,7 +186,7 @@ fn fit_arms(flights: &[Flight], arms: &Arms, drag: &[Axis], report: &Report) -> 
             stats.set(axis.name(), obj! {"ratio" => n / p, "source" => "given"});
             continue;
         }
-        let split = rows::stack_rows(flights.iter().map(|f| rows::split_rows(f, axis, drag.contains(&axis), Select::default())).collect());
+        let split = rows::stack_rows(flights.iter().map(|f| rows::split_rows(f, axis, drag.contains(&axis), gates.select(axis))).collect());
         let (ratio, se) = arm_ratio(&split.x, &split.y);
         arms.set(axis, 1.0, ratio);
         let profile: Vec<(f64, f64)> = ARM_PROFILE
@@ -154,7 +225,7 @@ fn json_g(x: f64) -> String {
 /// that each hold out one of DRAG_FOLDS contiguous, equal-row blocks of one
 /// flight's rows (excitation is bursty: time quarters can leave a fold
 /// training on a few dozen rows).
-pub fn choose_drag(flights: &[Flight], mode: DragMode, arms: &Arms) -> Result<(Vec<Axis>, Option<J>), String> {
+pub fn choose_drag(flights: &[Flight], mode: DragMode, arms: &Arms, gates: &Gates) -> Result<(Vec<Axis>, Option<J>), String> {
     if mode == DragMode::Off {
         return Ok((vec![], None));
     }
@@ -171,7 +242,7 @@ pub fn choose_drag(flights: &[Flight], mode: DragMode, arms: &Arms) -> Result<(V
     let mut sst = [0.0f64; 2];
     for f in flights {
         for (a, &axis) in ARM_AXES.iter().enumerate() {
-            let split = rows::split_rows(f, axis, true, Select::default());
+            let split = rows::split_rows(f, axis, true, gates.select(axis));
             let n = split.len();
             let fold: Vec<usize> = (0..n).map(|i| i * DRAG_FOLDS / n.max(1)).collect();
             for k in 0..DRAG_FOLDS {
@@ -227,6 +298,7 @@ pub struct Fitted {
     pub arms: Arms,
     pub drag: Vec<Axis>,
     pub map: VoltsMap,
+    pub gates: Gates,
     pub motors: MotorModel,
     /// Voltage-to-telemetry and voltage-to-airframe delays.
     pub telemetry_delay: Time,
@@ -270,7 +342,15 @@ fn filtered(x: &[Rate], gains: &[f64]) -> Vec<Rate> {
 /// voltages that late and through the gyro's low-pass stages as the sim
 /// models them, the rate axes' regressions fit best (summed 1 − R²), over
 /// whole log samples up to DELAY_SCAN. (delay, at the scan's edge)
-fn actuator_delay(flights: &[Flight], model: &MotorModel, arms: &Arms, map: VoltsMap, drag: &[Axis], report: &Report) -> Result<(Time, bool), String> {
+fn actuator_delay(
+    flights: &[Flight],
+    model: &MotorModel,
+    arms: &Arms,
+    map: VoltsMap,
+    drag: &[Axis],
+    gates: &Gates,
+    report: &Report,
+) -> Result<(Time, bool), String> {
     let gains: Vec<Vec<f64>> = flights.iter().map(gyro_gains).collect::<Result<_, _>>()?;
     let hz = flights.iter().map(|f| f.log_hz).fold(quantity!(0.0, Hz), |a, b| a.max(b));
     let max = num::round_even(f64::from(DELAY_SCAN * hz)) as usize;
@@ -287,7 +367,7 @@ fn actuator_delay(flights: &[Flight], model: &MotorModel, arms: &Arms, map: Volt
         Ok(RATE_AXES
             .iter()
             .map(|&axis| {
-                let r = rows::stack(&late, axis, arms, map, drag);
+                let r = rows::stack(&late, axis, arms, map, drag, gates);
                 1.0 - num::ols(&r.x, &r.y).2
             })
             .sum())
@@ -300,8 +380,8 @@ fn round_ms(t: Time) -> f64 {
 }
 
 /// The pooled fit over `flights` in the regressors' frame (no airframe).
-pub fn fit(flights: &[Flight], given: &Arms, map: VoltsMap, drag: &[Axis], report: &Report) -> Result<Fitted, String> {
-    let (arms, arm_stats) = fit_arms(flights, given, drag, report);
+pub fn fit(flights: &[Flight], given: &Arms, map: VoltsMap, drag: &[Axis], gates: &Gates, report: &Report) -> Result<Fitted, String> {
+    let (arms, arm_stats) = fit_arms(flights, given, drag, gates, report);
     (report.check)()?;
     let mut out = obj! {"motor_speed" => MOTOR_SPEED_UNIT};
     let mut fit_stats = J::obj();
@@ -310,10 +390,10 @@ pub fn fit(flights: &[Flight], given: &Arms, map: VoltsMap, drag: &[Axis], repor
     let (mut telemetry, mut actuator) = (quantity!(0.0, s), quantity!(0.0, s));
     for axis in AXES {
         if axis == Axis::Motors {
-            let r = rows::stack(flights, axis, &arms, map, drag);
+            let r = rows::stack(flights, axis, &arms, map, drag, gates);
             let b = num::lstsq(&r.x, &r.y);
             let m = motors::fit(flights, map, [b[0], b[1], b[2]], DELAY_SCAN, report.check)?;
-            let (airframe, airframe_edge) = actuator_delay(flights, &m.model, &arms, map, drag, report)?;
+            let (airframe, airframe_edge) = actuator_delay(flights, &m.model, &arms, map, drag, gates, report)?;
             let k = m.model.values();
             let mut block = J::obj();
             let mut rel = J::obj();
@@ -350,7 +430,7 @@ pub fn fit(flights: &[Flight], given: &Arms, map: VoltsMap, drag: &[Axis], repor
             continue;
         }
         (report.check)()?;
-        let r = rows::stack(flights, axis, &arms, map, drag);
+        let r = rows::stack(flights, axis, &arms, map, drag, gates);
         let (beta, se, r2) = num::ols(&r.x, &r.y);
         let mut block = J::obj();
         let mut rel = J::obj();
@@ -359,7 +439,13 @@ pub fn fit(flights: &[Flight], given: &Arms, map: VoltsMap, drag: &[Axis], repor
             rel.set(name, rel_se(se[i], beta[i]));
         }
         out.set(axis.name(), block);
-        fit_stats.set(axis.name(), obj! {"r2" => num::round_to(r2, 4), "rows" => r.len(), "rel_se" => rel});
+        fit_stats.set(axis.name(), obj! {
+            "r2" => num::round_to(r2, 4),
+            "rows" => r.len(),
+            "gate" => num::round_to(gates.threshold(axis), 2),
+            "gate_settled" => gates.settled(axis),
+            "rel_se" => rel,
+        });
         let shown: Vec<String> =
             r.names.iter().enumerate().map(|(i, n)| format!("{n}={}±{}", g6(beta[i]), percent(rel_se(se[i], beta[i])))).collect();
         (report.say)(&format!("{:7} R²={r2:.4} n={:7}  {}", axis.name(), r.len(), shown.join("  ")));
@@ -397,6 +483,7 @@ pub fn fit(flights: &[Flight], given: &Arms, map: VoltsMap, drag: &[Axis], repor
         arms,
         drag: drag.to_vec(),
         map,
+        gates: *gates,
         motors: motor_model.expect("the motors are fitted"),
         telemetry_delay: telemetry,
         actuator_delay: actuator,
@@ -429,6 +516,7 @@ pub struct Stored {
     pub arms: Arms,
     pub drag: Vec<Axis>,
     pub map: VoltsMap,
+    pub gates: Gates,
     pub motors: MotorModel,
     pub telemetry_delay: Time,
     pub actuator_delay: Time,
@@ -452,6 +540,14 @@ impl Stored {
             Some(J::Str(v)) => VoltsMap::parse(v)?,
             _ => VoltsMap::R,
         };
+        let mut gates = Gates::default();
+        for axis in RATE_AXES {
+            let stats = c.get("fit").and_then(|f| f.get(axis.name()));
+            if let Some(t) = stats.and_then(|s| s.get("gate")).and_then(J::as_f64) {
+                let settled = !matches!(stats.and_then(|s| s.get("gate_settled")), Some(J::Bool(false)));
+                gates.set(axis, t, settled);
+            }
+        }
         let motors = MotorModel::from_values([need("motors", "motorVel")?, need("motors", "motorVelSq")?, need("motors", "motorAccel")?]);
         let ms = |key: &str| quantity!(1e-3 * num("latency", key).unwrap_or(0.0), s);
         Ok(Stored {
@@ -459,6 +555,7 @@ impl Stored {
             arms,
             drag,
             map,
+            gates,
             motors,
             telemetry_delay: ms("voltage_to_telemetry_ms"),
             actuator_delay: ms("actuator_ms"),
@@ -483,6 +580,7 @@ impl From<&Fitted> for Stored {
             arms: f.arms,
             drag: f.drag.clone(),
             map: f.map,
+            gates: f.gates,
             motors: f.motors,
             telemetry_delay: f.telemetry_delay,
             actuator_delay: f.actuator_delay,
@@ -497,7 +595,7 @@ pub fn evaluate(fit: &Stored, flight: &Flight) -> Result<Vec<(Axis, f64)>, Strin
     AXES.iter()
         .map(|&axis| {
             let f = if axis == Axis::Motors { &lagged } else { flight };
-            let r = rows::rows(f, axis, &fit.arms, fit.map, &fit.drag, Select::default());
+            let r = rows::rows(f, axis, &fit.arms, fit.map, &fit.drag, fit.gates.select(axis));
             let beta = fit.beta(axis, &r.names)?;
             Ok((axis, num::r2(&r.x, &r.y, &beta)))
         })

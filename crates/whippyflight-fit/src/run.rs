@@ -102,7 +102,8 @@ pub fn fit_flights(flights: Vec<Flight>, opts: &Options, report: &Report) -> Res
         airframe::check_layout(d)?;
     }
     let given = opts.given_arms();
-    let (drag, evidence) = fit::choose_drag(&flights, opts.drag, &given)?;
+    let gates = fit::choose_gates(&flights, &given, report);
+    let (drag, evidence) = fit::choose_drag(&flights, opts.drag, &given, &gates)?;
     let names: Vec<&str> = drag.iter().map(|a: &Axis| a.name()).collect();
     (report.say)(&format!(
         "airframe drag: {} (--drag {}{})",
@@ -110,7 +111,7 @@ pub fn fit_flights(flights: Vec<Flight>, opts: &Options, report: &Report) -> Res
         opts.drag.name(),
         evidence.as_ref().map_or(String::new(), |e| format!("; {}", e.to_value()))
     ));
-    let mut fitted = fit::fit(&flights, &given, opts.map, &drag, report)?;
+    let mut fitted = fit::fit(&flights, &given, opts.map, &drag, &gates, report)?;
     let out = &mut fitted.json;
     if let Some(e) = evidence {
         out.get_mut("drag").unwrap().set("selection", e);

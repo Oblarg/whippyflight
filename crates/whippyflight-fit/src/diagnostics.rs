@@ -4,8 +4,10 @@
 //!
 //! Per axis (yaw, pitch, roll: angular acceleration in rot/s²; motors: volts):
 //!  * R² of the pooled fit on its own rows, and held out: leave one flight
-//!    out with two or more flights, else each quarter of the lone flight
-//!    scored by a fit to the other three;
+//!    out with two or more flights, else whole maneuvers of the lone flight
+//!    in up to HELDOUT_FOLDS folds;
+//!  * excitation: the spread of the fit's rows' angular acceleration over
+//!    that of the rows the loosest gate drops (hover turbulence);
 //!  * coefficients with relative standard errors;
 //!  * measured vs predicted on a random sample of rows, and the residual
 //!    histogram;
@@ -52,6 +54,8 @@ const EXCERPT_S: f64 = 6.0;
 const HELDOUT_FOLDS: usize = 4;
 
 const MAX_HELDOUT_DROP: f64 = 0.1;
+/// About 10 dB: below this the axis's moves barely stand out from hover.
+const MIN_EXCITATION: f64 = 3.0;
 const MIN_TOTAL_KEPT_S: f64 = 30.0;
 
 /// Slower than this is a bias over one flick (a 0.3 s hold between its rise
@@ -133,7 +137,7 @@ fn residual(r: &Rows, beta: &DVector<f64>) -> DVector<f64> {
 fn residual_spectra(flights: &[Flight], axis: Axis, fit: &Stored) -> Result<Vec<Spectrum>, String> {
     let mut out = vec![];
     for f in flights {
-        let r = rows::rows(f, axis, &fit.arms, fit.map, &fit.drag, Select { gated: false, window: Some(SPLIT_WINDOW) });
+        let r = rows::rows(f, axis, &fit.arms, fit.map, &fit.drag, Select { gated: false, window: Some(SPLIT_WINDOW), threshold: None });
         let resid = residual(&r, &fit.beta(axis, &r.names)?);
         let hz = value!(f.log_hz, Hz);
         let (shortest, longest) = ((SEGMENT_S.0 * hz) as usize, (SEGMENT_S.1 * hz) as usize);
@@ -217,24 +221,35 @@ fn turbulence(spectra: &[(Axis, Vec<Spectrum>)], splits: &[(Axis, Option<f64>)])
     out
 }
 
-/// Per-axis held-out R², pooled over folds as 1 − ΣSSE/ΣSST. Folds
-/// partition the pooled fit's own rows (by flight, or a lone flight's rows
-/// into contiguous blocks of equal count) rather than re-gating pieces of a
-/// flight, so every fold is scored on rows the deployed fit was made from.
-/// Blocks are equal in rows, not duration: excitation comes in bursts, and
-/// equal-duration folds can leave a fold trained on a handful of rows.
+/// Per-axis held-out R², pooled over folds as 1 − ΣSSE/ΣSST, SST about the
+/// mean of every row. Folds partition the pooled fit's own rows (by flight,
+/// or a lone flight's maneuvers) rather than re-gating pieces of a flight, so
+/// every fold is scored on rows the deployed fit was made from. A maneuver
+/// is a run of rows no more than a window apart: cutting one would train on
+/// its rise and score its release, and leave a fold with little spread
+/// about its own mean. Maneuvers fill HELDOUT_FOLDS folds in time order, by
+/// rows (excitation comes in bursts); fewer than two give no held-out R².
 fn heldout_r2(flights: &[Flight], fit: &Stored, axis: Axis) -> Option<f64> {
-    let parts: Vec<Rows> = flights.iter().map(|f| rows::rows(f, axis, &fit.arms, fit.map, &fit.drag, Select::default())).collect();
+    let parts: Vec<Rows> = flights.iter().map(|f| rows::rows(f, axis, &fit.arms, fit.map, &fit.drag, fit.gates.select(axis))).collect();
     let mut fold = vec![];
-    for (k, p) in parts.iter().enumerate() {
-        let n = p.len();
-        if flights.len() >= 2 {
-            fold.extend(std::iter::repeat_n(k, n));
-        } else {
-            fold.extend((0..n).map(|i| i * HELDOUT_FOLDS / n.max(1)));
+    if flights.len() >= 2 {
+        for (k, p) in parts.iter().enumerate() {
+            fold.extend(std::iter::repeat_n(k, p.len()));
+        }
+    } else {
+        let c = &parts[0].center;
+        let n = rows::window(&flights[0], axis);
+        let starts: Vec<usize> = (0..c.len()).filter(|&i| i == 0 || c[i] < c[i - 1] || c[i] - c[i - 1] > n).chain([c.len()]).collect();
+        if starts.len() < 3 {
+            return None;
+        }
+        let folds = HELDOUT_FOLDS.min(starts.len() - 1);
+        for w in starts.windows(2) {
+            fold.extend(std::iter::repeat_n((w[0] + w[1]) / 2 * folds / c.len(), w[1] - w[0]));
         }
     }
     let all = rows::stack_rows(parts);
+    let mean = all.y.mean();
     let mut folds: Vec<usize> = fold.clone();
     folds.sort_unstable();
     folds.dedup();
@@ -247,9 +262,9 @@ fn heldout_r2(flights: &[Flight], fit: &Stored, axis: Axis) -> Option<f64> {
         let rest: Vec<bool> = held.iter().map(|h| !h).collect();
         let (xt, yt) = num::select_rows(&all.x, &all.y, &rest);
         let (xh, yh) = num::select_rows(&all.x, &all.y, &held);
-        let (a, b) = num::sse_sst(&xh, &yh, &num::lstsq(&xt, &yt));
-        sse += a;
-        sst += b;
+        let resid = &yh - xh * num::lstsq(&xt, &yt);
+        sse += resid.dot(&resid);
+        sst += yh.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>();
     }
     (sst != 0.0).then(|| num::round_to(1.0 - sse / sst, 4))
 }
@@ -305,7 +320,7 @@ fn histogram(x: &[f64], bins: usize, lim: f64) -> (Vec<f64>, Vec<usize>) {
 
 /// Measured and predicted over the EXCERPT_S window with the most rows.
 fn excerpt(flight: &Flight, axis: Axis, fit: &Stored, beta: &DVector<f64>) -> J {
-    let r = rows::rows(flight, axis, &fit.arms, fit.map, &fit.drag, Select::default());
+    let r = rows::rows(flight, axis, &fit.arms, fit.map, &fit.drag, fit.gates.select(axis));
     // Rows are the four motors' in turn; the first motor's run ends where the samples wrap.
     let end = if axis == Axis::Motors { (1..r.len()).find(|&i| r.center[i] < r.center[i - 1]).unwrap_or(r.len()) } else { r.len() };
     if end == 0 {
@@ -332,6 +347,24 @@ fn excerpt(flight: &Flight, axis: Axis, fit: &Stored, beta: &DVector<f64>) -> J 
         "measured" => round5(pick.iter().map(|&i| r.y[i])),
         "predicted" => round5(pick.iter().map(|&i| pred[i])),
     }
+}
+
+/// The spread of a rate axis's gated rows' angular acceleration over that
+/// of the usable rows the loosest gate drops.
+fn excitation(flights: &[Flight], fit: &Stored, axis: Axis, gated: &[f64]) -> Option<f64> {
+    let every = Select { gated: false, window: None, threshold: None };
+    let mut quiet = vec![];
+    for f in flights {
+        let r = rows::rows(f, axis, &fit.arms, fit.map, &fit.drag, every);
+        let rate: Vec<f64> = r.x.column(0).iter().map(|v| v.abs()).collect();
+        if rate.is_empty() {
+            continue;
+        }
+        let limit = axis.threshold() * num::percentile(&rate, rows::EXCITATION_PERCENTILE);
+        quiet.extend(rate.iter().zip(r.y.iter()).filter(|&(&w, _)| w <= limit).map(|(_, &y)| y));
+    }
+    let floor = num::std(&quiet);
+    (floor > 0.0 && !gated.is_empty()).then(|| num::std(gated) / floor)
 }
 
 fn names_of(fit: &Stored, flight: &Flight, axis: Axis) -> Vec<String> {
@@ -376,7 +409,7 @@ pub fn diagnostics(flights: &[Flight], fit: &Stored, report: &Report) -> Result<
     for (i, &axis) in AXES.iter().enumerate() {
         let names = names_of(fit, &flights[0], axis);
         let beta = fit.beta(axis, &names)?;
-        let r = rows::stack(&lagged, axis, &fit.arms, fit.map, &fit.drag);
+        let r = rows::stack(&lagged, axis, &fit.arms, fit.map, &fit.drag, &fit.gates);
         let pred: DVector<f64> = &r.x * &beta;
         let resid: Vec<f64> = r.y.iter().zip(pred.iter()).map(|(y, p)| y - p).collect();
         let (sse, sst) = num::sse_sst(&r.x, &r.y, &beta);
@@ -398,10 +431,21 @@ pub fn diagnostics(flights: &[Flight], fit: &Stored, report: &Report) -> Result<
         {
             warnings.push(obj! {"code" => "overfit", "axis" => axis.name(), "r2" => num::round_to(r2, 3), "heldout_r2" => h});
         }
+        let excited = (axis != Axis::Motors).then(|| excitation(flights, fit, axis, r.y.as_slice())).flatten();
+        if let Some(e) = excited
+            && e < MIN_EXCITATION
+        {
+            warnings.push(obj! {"code" => "under_excited", "axis" => axis.name(), "value" => num::round_to(e, 1), "limit" => MIN_EXCITATION});
+        }
+        if !fit.gates.settled(axis) {
+            warnings.push(obj! {"code" => "gate_unsettled", "axis" => axis.name(), "gate" => num::round_to(fit.gates.threshold(axis), 2)});
+        }
         let y = r.y.as_slice();
         axes.set(axis.name(), obj! {
             "unit" => unit(axis),
             "rows" => r.len(),
+            "gate" => (axis != Axis::Motors).then(|| num::round_to(fit.gates.threshold(axis), 2)),
+            "excitation" => excited.map(|e| num::round_to(e, 2)),
             "r2" => num::round_to(r2, 4),
             "heldout_r2" => heldout[i],
             "measured_std" => num::round_to(num::std(y), 5),
@@ -460,7 +504,7 @@ pub fn diagnostics(flights: &[Flight], fit: &Stored, report: &Report) -> Result<
     }
     Ok(obj! {
         "version" => 1usize,
-        "heldout_method" => if flights.len() >= 2 { "leave one flight out".to_string() } else { format!("{HELDOUT_FOLDS} blocks of one flight") },
+        "heldout_method" => if flights.len() >= 2 { "leave one flight out".to_string() } else { format!("maneuvers of one flight, in up to {HELDOUT_FOLDS} folds") },
         "kept_s" => num::round_to(kept, 1),
         "drag_axes" => fit.drag.iter().map(|a| a.name()).collect::<Vec<_>>(),
         "axes" => axes,

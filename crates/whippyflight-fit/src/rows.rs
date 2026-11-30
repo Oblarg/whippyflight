@@ -19,7 +19,7 @@ use crate::units::*;
 
 /// main.R's windows, in samples of the log it was tuned on.
 const R_LOG_HZ: f64 = 1609.0;
-const EXCITATION_PERCENTILE: f64 = 99.5;
+pub const EXCITATION_PERCENTILE: f64 = 99.5;
 /// Accelerometer low-pass of the drag regressors (the firmware's filter).
 pub const DRAG_LP: Freq = quantity!(5.0, Hz);
 pub const DRAG_TERMS: [&str; 2] = ["accX", "accY"];
@@ -217,16 +217,54 @@ fn names(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
 }
 
-/// Which rows: the excited ones, or every usable one; and the window.
+/// Which rows: the excited ones (past `threshold`, else the axis's own), or
+/// every usable one; and the window.
 #[derive(Clone, Copy, Debug)]
 pub struct Select {
     pub gated: bool,
     pub window: Option<usize>,
+    pub threshold: Option<f64>,
 }
 
 impl Default for Select {
     fn default() -> Self {
-        Select { gated: true, window: None }
+        Select { gated: true, window: None, threshold: None }
+    }
+}
+
+/// Each rate axis's gate threshold (see `fit::choose_gates`), and whether
+/// its thrust coefficient settled before the strictest gate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Gates {
+    threshold: [f64; 3],
+    settled: [bool; 3],
+}
+
+impl Default for Gates {
+    fn default() -> Self {
+        Gates { threshold: [Axis::Roll.threshold(); 3], settled: [true; 3] }
+    }
+}
+
+impl Gates {
+    pub fn threshold(&self, axis: Axis) -> f64 {
+        match axis {
+            Axis::Motors => axis.threshold(),
+            _ => self.threshold[axis.gyro()],
+        }
+    }
+
+    pub fn settled(&self, axis: Axis) -> bool {
+        axis == Axis::Motors || self.settled[axis.gyro()]
+    }
+
+    pub fn set(&mut self, axis: Axis, threshold: f64, settled: bool) {
+        self.threshold[axis.gyro()] = threshold;
+        self.settled[axis.gyro()] = settled;
+    }
+
+    pub fn select(&self, axis: Axis) -> Select {
+        Select { threshold: (axis != Axis::Motors).then(|| self.threshold(axis)), ..Select::default() }
     }
 }
 
@@ -251,7 +289,7 @@ pub fn split_rows(flight: &Flight, axis: Axis, drag: bool, sel: Select) -> Rows 
         }
     }
     let y: Vec<f64> = accels(&cfd(rate, &flight.t, n)).collect();
-    let keep = gate(&flight.good, &cols[0], axis.threshold(), n, sel.gated);
+    let keep = gate(&flight.good, &cols[0], sel.threshold.unwrap_or(axis.threshold()), n, sel.gated);
     let center = (0..flight.len() - n).map(|k| k + n / 2 - 1).collect();
     keep_rows(matrix(cols), y, names, center, &keep)
 }
@@ -289,7 +327,7 @@ pub fn rows(flight: &Flight, axis: Axis, arms: &Arms, map: VoltsMap, drag: &[Axi
             let accel: Vec<AngAccel> = (0..a0.len()).map(|k| -a0[k] + a2[k] + a1[k] - a3[k]).collect();
             let cols = vec![rates(trunc(rate, n)).collect(), speeds_sq(trunc(&torque, n)).collect::<Vec<_>>(), accels(&accel).collect()];
             let y: Vec<f64> = accels(&cfd(rate, t, n)).collect();
-            let keep = gate(&flight.good, &cols[0], axis.threshold(), n, sel.gated);
+            let keep = gate(&flight.good, &cols[0], sel.threshold.unwrap_or(axis.threshold()), n, sel.gated);
             let center = (0..flight.len() - n).map(|k| k + n / 2 - 1).collect();
             keep_rows(matrix(cols), y, names(&["yawRate", "propVelSumSq", "propAccelSum"]), center, &keep)
         }
@@ -356,8 +394,8 @@ pub fn pairing_check(flight: &Flight) -> Vec<(Axis, Vec<(Axis, f64)>)> {
 }
 
 /// Rows of several flights, stacked.
-pub fn stack(flights: &[Flight], axis: Axis, arms: &Arms, map: VoltsMap, drag: &[Axis]) -> Rows {
-    let parts: Vec<Rows> = flights.iter().map(|f| rows(f, axis, arms, map, drag, Select::default())).collect();
+pub fn stack(flights: &[Flight], axis: Axis, arms: &Arms, map: VoltsMap, drag: &[Axis], gates: &Gates) -> Rows {
+    let parts: Vec<Rows> = flights.iter().map(|f| rows(f, axis, arms, map, drag, gates.select(axis))).collect();
     stack_rows(parts)
 }
 

@@ -201,7 +201,9 @@ fn read_json(path: &Path) -> Result<J, String> {
 
 /// A flight's own pooled fit, scored on it.
 fn own_r2(flight: &Flight, given: &Arms, map: VoltsMap, drag: &[Axis]) -> Result<(Stored, Vec<(Axis, f64)>), String> {
-    let own = Stored::from(&fit::fit(std::slice::from_ref(flight), given, map, drag, &Report::quiet())?);
+    let own = std::slice::from_ref(flight);
+    let gates = fit::choose_gates(own, given, &Report::quiet());
+    let own = Stored::from(&fit::fit(own, given, map, drag, &gates, &Report::quiet())?);
     let r2 = fit::evaluate(&own, flight)?;
     Ok((own, r2))
 }
@@ -256,12 +258,13 @@ fn crossval(logs: &[String], parts: usize, output: Option<&Path>, opts: &run::Op
         airframe::check_layout(&airframe::read_dump(d)?)?;
     }
     let given = opts.given_arms();
-    let (drag, _) = fit::choose_drag(&flights, opts.drag, &given)?;
+    let gates = fit::choose_gates(&flights, &given, report);
+    let (drag, _) = fit::choose_drag(&flights, opts.drag, &given, &gates)?;
     let mut rows = vec![];
     let mut singles = vec![];
     for (i, f) in flights.iter().enumerate() {
         let others: Vec<Flight> = flights.iter().enumerate().filter(|&(j, _)| j != i).map(|(_, g)| g.clone()).collect();
-        let loo = Stored::from(&fit::fit(&others, &given, opts.map, &drag, &Report::quiet())?);
+        let loo = Stored::from(&fit::fit(&others, &given, opts.map, &drag, &gates, &Report::quiet())?);
         let (own, own_r2) = own_r2(f, &given, opts.map, &drag)?;
         singles.push(frame::canonical(&own.json)?);
         rows.push((f.label.clone(), fit::evaluate(&loo, f)?, own_r2));

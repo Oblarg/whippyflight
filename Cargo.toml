@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/whippyflight-control", "crates/whippyflight-sim", "crates/whippyflight-design", "crates/whippyflight-fit"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 authors = ["Oblarg"]
 license = "MIT OR Apache-2.0"
